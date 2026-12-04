@@ -1,74 +1,112 @@
+//mydesignnew  –  Manorama-style: BIG BREAKING banner + photo on top (fades to white),
+//                HUGE bold red title lines, black sub lines, cyan footer bar (no logo)
+//                + AD STRIP at the BOTTOM of the poster (image / video banner / local fallback video)
+
 const { createCanvas, GlobalFonts, loadImage } = require("@napi-rs/canvas");
-const path = require("path");
-const fs   = require("fs");
+const path  = require("path");
+const sharp = require("sharp");
+const fs    = require("fs");
+const os    = require("os");
+
+// ── fluent-ffmpeg + ffmpeg-static for frame extraction (ad video) ──
+let ffmpeg;
+try {
+  ffmpeg = require("fluent-ffmpeg");
+  const ffmpegPath  = require("ffmpeg-static");
+  const ffprobePath = require("ffprobe-static").path;
+
+  if (ffmpegPath && fs.existsSync(ffmpegPath)) {
+    ffmpeg.setFfmpegPath(ffmpegPath);
+  } else {
+    console.error("❌ ffmpeg binary missing:", ffmpegPath);
+  }
+
+  if (ffprobePath && fs.existsSync(ffprobePath)) {
+    ffmpeg.setFfprobePath(ffprobePath);
+  } else {
+    console.error("❌ ffprobe binary missing:", ffprobePath);
+  }
+} catch (err) {
+  console.error("[Video] fluent-ffmpeg setup failed:", err.message);
+  ffmpeg = null;
+}
 
 // ── Font: ONLY AnekMalayalam_SemiCondensed-Bold.ttf ───────────
 // Put the file in  server/fonts/AnekMalayalam_SemiCondensed-Bold.ttf
 const FONT_FILE = path.join(__dirname, "../fonts/AnekMalayalam_SemiCondensed-Bold.ttf");
 if (fs.existsSync(FONT_FILE)) {
   GlobalFonts.registerFromPath(FONT_FILE, "Malayalam");
+  GlobalFonts.registerFromPath(FONT_FILE, "English");      // used by the ad strip text
   console.log("[Fonts] using", path.basename(FONT_FILE));
 } else {
   console.error("❌ AnekMalayalam_SemiCondensed-Bold.ttf not found in server/fonts");
 }
 const FONT = "Malayalam, sans-serif";
 
-// Optional channel logo (PNG with transparency). Put it in server/assets/logo.png
-const LOGO_FILE = path.join(__dirname, "../assets/logo.png");
+// ── Asset paths ──────────────────────────────────────────────
+const FALLBACK_VIDEO_PATH =
+  process.env.FALLBACK_VIDEO ||
+  path.join(__dirname, "../assets/ad_fallback.mp4");
 
 // ═══════════════════════════════════════════════════════════════
-// POSTER SIZE  (taller than 4:5 → more room for the photos)
-//   1080 × 1620 = 2:3.  Make it taller still by raising H (e.g. 1700).
+// POSTER SIZE  (unchanged)
 // ═══════════════════════════════════════════════════════════════
 const W = 1080;
-const H = 1620;
+const H = 1412;
+
+// Ad strip (sits BELOW the poster)
+const DEFAULT_AD_H = 180;
+const MAX_AD_H     = 320;
 
 // ═══════════════════════════════════════════════════════════════
-// DESIGN  –  "Split"   (copy of the 4BLAZE reference)
+// DESIGN  –  "Manorama Music" style  (no logo)
 //
-//   ┌───────────────┬──────────────┐
-//   │  PHOTO 1      │   PHOTO 2    │  top band      (2 photos side by side)
-//   │ ░░░░░░░░░░ fade to black ░░░░│
-//   │   white  line 1              │
-//   │   white  line 2              │  title – centred, black background
-//   │   YELLOW line 3  (bigger)    │
-//   │   white  line 4              │
-//   │ ░░░░░░░░░░ fade from black ░░│
-//   │  PHOTO 3      │   PHOTO 4    │  bottom band   (2 photos side by side)
-//   │          [ LOGO ]            │  small logo, bottom centre
-//   └───────────────┴──────────────┘
+//   ┌──────────────────────────────┐
+//   │ BIG │ BREAKING               │  full-width banner (kept)
+//   │ 02.12.2026                   │  date over the photo
+//   │                              │
+//   │        FULL-WIDTH PHOTO      │
+//   │ ░░░░ fade into white ░░░░░░░ │
+//   │  RED  HUGE BOLD title 1      │
+//   │  RED  HUGE BOLD title 2      │
+//   │   black sub line 3           │
+//   │   black sub line 4           │
+//   │     ▕ cyan footer bar ▏      │
+//   ├──────────────────────────────┤
+//   │        AD STRIP              │  image / video banner / fallback video  ← BOTTOM
+//   └──────────────────────────────┘
 // ═══════════════════════════════════════════════════════════════
 
-const BG      = "#000000";
+const BG_RGB  = "246,246,246";
+const BG      = `rgb(${BG_RGB})`;
 const WHITE   = "#ffffff";
-const YELLOW  = "#ffd60a";
-const CRIMSON = "#e0152b";
+const RED     = "#e4000f";
+const BLACK   = "#111111";
+const YELLOW  = "#ffd500";
 
-// Photo bands
-const TOP_H        = Math.round(H * 0.38);    // bottom edge of the top band
-const BOTTOM_Y     = Math.round(H * 0.645);   // top edge of the bottom band
-const TOP_SPLIT    = 0.478;                   // left photo width share, top band
-const BOTTOM_SPLIT = 0.5;                     // left photo width share, bottom band
-const GAP          = 6;                       // gap between two photos
-const FADE_TOP     = 80;                      // black fade at the bottom of the top band
-const FADE_BOTTOM  = 100;                     // black fade at the top of the bottom band
-const FOCUS_TOP    = { x: 0.5, y: 0.30 };
-const FOCUS_BOTTOM = { x: 0.5, y: 0.40 };
-// when ONE news photo is used for both bands: top shows its upper part, bottom its lower part
-const SAME_FOCUS_TOP    = { x: 0.5, y: 0.22 };
-const SAME_FOCUS_BOTTOM = { x: 0.5, y: 0.78 };
+// Photo + fade
+const BANNER_H      = Math.round(H * 0.11);   // BIG BREAKING banner height
+const FADE_START    = Math.round(H * 0.46);   // photo is clear down to here
+const FADE_END      = Math.round(H * 0.62);   // photo is fully faded into the background here
+const DEFAULT_FOCUS = { x: 0.5, y: 0.35 };
 
-// Title
-const TEXT_MAX_W   = Math.round(W * 0.98);
-const SIZE_MAX     = 160;
-const TEXT_MIN     = 30;
-const SMALL_SCALE  = 0.84;    // small lines (1st, 3rd, 5th…) = big line size × 0.84; big lines are 2nd, 4th, 6th…
-const LINE_H       = 1.18;
-const MAX_LINES    = 6;
-const TEXT_PAD_TOP = 40;      // title area starts this much above the bottom of the top band
-const TEXT_PAD_BOT = 30;      // …and ends this much below the top of the bottom band
+// Title area
+const TITLE_TOP        = Math.round(H * 0.49);  // title may start on the faded part of the photo
+const TITLE_BOTTOM_GAP = 30;                    // space between the last title line and the footer
+const TEXT_MAX_W  = Math.round(W * 0.985);      // lines may use almost the full width
+const SIZE_MAX    = 260;
+const TEXT_MIN    = 30;
+const SMALL_SCALE = 0.80;                       // black / white lines = red size × 0.80
+const LINE_H      = 1.08;
+const MAX_LINES   = 7;
+const BOLD_STROKE  = 0.020;                     // red lines: extra weight = size × this
+const BLACK_STROKE = 0.0;                       // black lines: extra weight (0 = plain Bold; try 0.015)
+const RIM_STROKE   = 0.120;                     // white outline around red letters = size × this
 
-const BRAND_NAME = process.env.BRAND_NAME || "KERALA NEWS 24X7";
+// Footer
+const FOOTER_H    = 80;
+
+const BRAND_NAME  = process.env.BRAND_NAME || "KERALA NEWS 24X7";
 
 // ═══════════════════════════════════════════════════════════════
 // HELPERS
@@ -79,6 +117,17 @@ function toNodeBuffer(data) {
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   if (ArrayBuffer.isView(data))    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   throw new TypeError(`toNodeBuffer: unsupported type ${Object.prototype.toString.call(data)}`);
+}
+
+async function fetchBuffer(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  return toNodeBuffer(await res.arrayBuffer());
+}
+
+async function fetchAsJpegBuffer(url) {
+  const raw = await fetchBuffer(url);
+  return toNodeBuffer(await sharp(raw).jpeg().toBuffer());
 }
 
 async function canvasToBuffer(canvas, mime = "image/png") {
@@ -99,10 +148,6 @@ function rrect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function setSpacing(ctx, px) {
-  try { ctx.letterSpacing = `${px}px`; } catch { /* older canvas builds */ }
-}
-
 function cleanText(s, upper) {
   const t = String(s ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
   return upper ? t.toUpperCase() : t;
@@ -110,9 +155,25 @@ function cleanText(s, upper) {
 
 const wordsOf = (s) => String(s).split(" ").filter(Boolean);
 
+const textW = (ctx, t, size) => {
+  ctx.font = `${size}px ${FONT}`;
+  return ctx.measureText(t).width;
+};
+
+function todayDate() {
+  try {
+    return new Date()
+      .toLocaleDateString("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "2-digit", year: "numeric" })
+      .replace(/\//g, ".");
+  } catch {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`;
+  }
+}
+
 // ═══════════════════════════════════════════════════════════════
 // PHOTO LOADING  (robust: any format, redirects, bad headers)
-//   url / file path / data-URI / Buffer  →  normalised JPEG  →  canvas image
 // ═══════════════════════════════════════════════════════════════
 
 async function sourceToBuffer(src) {
@@ -145,7 +206,6 @@ async function loadPhoto(src) {
     const raw = await sourceToBuffer(src);
     let buf = raw;
     try {
-      const sharp = require("sharp");
       buf = await sharp(raw, { failOn: "none" })
         .rotate()
         .resize({ width: 2200, height: 2200, fit: "inside", withoutEnlargement: true })
@@ -165,32 +225,212 @@ async function loadPhoto(src) {
   }
 }
 
-// loads a list, keeps focus points aligned with the photos that really loaded
-async function loadList(sources, focuses, defFocus) {
-  const out = await Promise.all(
-    sources.map(async (s, i) => {
-      const img = await loadPhoto(s);
-      if (!img) return null;
-      const f = (focuses && focuses[i]) || defFocus;
-      return {
-        img,
-        focus: {
-          x: clamp(Number(f.x) || defFocus.x, 0, 1),
-          y: clamp(Number(f.y) || defFocus.y, 0, 1),
-        },
-      };
-    })
-  );
-  return out.filter(Boolean);
+// ═══════════════════════════════════════════════════════════════
+// AD STRIP  –  height + text helpers
+// ═══════════════════════════════════════════════════════════════
+
+function computeAdHeight(adImg) {
+  if (!adImg) return DEFAULT_AD_H;
+  const naturalH = Math.round((adImg.height / adImg.width) * W);
+  return Math.min(MAX_AD_H, Math.max(DEFAULT_AD_H, naturalH));
+}
+
+// Stroke thickness (ad strip text only)
+const MALAYALAM_BOLD_W = 0.012;
+
+function fillTextBold(ctx, text, x, y, fontSize, extraWidth = 0) {
+  const lineWidth = Math.max(0, fontSize * MALAYALAM_BOLD_W + extraWidth);
+  ctx.save();
+  if (lineWidth > 0.01) {
+    ctx.lineJoin    = "round";
+    ctx.miterLimit  = 2;
+    ctx.lineWidth   = lineWidth;
+    ctx.strokeStyle = ctx.fillStyle;
+    ctx.strokeText(text, x, y);
+  }
+  ctx.fillText(text, x, y);
+  ctx.restore();
 }
 
 // ═══════════════════════════════════════════════════════════════
-// PHOTO BANDS
+// VIDEO FRAME EXTRACTION
+// ═══════════════════════════════════════════════════════════════
+
+function extractVideoFrame(videoPath, atSecond = 1) {
+  return new Promise((resolve) => {
+    if (!ffmpeg) {
+      console.warn("[Video] fluent-ffmpeg not available — skipping frame extract");
+      return resolve(null);
+    }
+
+    if (!fs.existsSync(videoPath)) {
+      console.warn("[Video] File not found:", videoPath);
+      return resolve(null);
+    }
+
+    try {
+      const stat = fs.statSync(videoPath);
+      if (stat.size === 0) {
+        console.warn("[Video] File is zero bytes:", videoPath);
+        return resolve(null);
+      }
+    } catch (e) {
+      console.warn("[Video] Could not stat file:", videoPath, e.message);
+      return resolve(null);
+    }
+
+    const tmpFile = path.join(os.tmpdir(), `ad_frame_${Date.now()}.png`);
+    let settled = false;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      console.error("[Video] Frame extraction timed out:", videoPath);
+      fs.unlink(tmpFile, () => {});
+      finish(null);
+    }, 15000);
+
+    ffmpeg(videoPath)
+      .on("error", (err) => {
+        clearTimeout(timer);
+        console.error("[Video] Frame extraction failed:", err.message);
+        fs.unlink(tmpFile, () => {});
+        finish(null);
+      })
+      .on("end", async () => {
+        clearTimeout(timer);
+        try {
+          if (!fs.existsSync(tmpFile)) {
+            console.error("[Video] Expected frame file was never written:", tmpFile);
+            return finish(null);
+          }
+          const raw     = fs.readFileSync(tmpFile);
+          const jpegBuf = toNodeBuffer(await sharp(raw).jpeg().toBuffer());
+          fs.unlink(tmpFile, () => {});
+          finish(jpegBuf);
+        } catch (e) {
+          console.error("[Video] Sharp conversion failed:", e.message);
+          fs.unlink(tmpFile, () => {});
+          finish(null);
+        }
+      })
+      .screenshots({
+        timestamps: [atSecond],
+        filename:   path.basename(tmpFile),
+        folder:     path.dirname(tmpFile),
+        size:       `${W}x?`,
+      });
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// AD STRIP  (same as the other poster file; drawn at yOffset = H → bottom)
+// ═══════════════════════════════════════════════════════════════
+
+function drawAdStrip(ctx, adImg, yOffset, adH) {
+
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, yOffset, W, adH);
+
+  if (adImg) {
+    const scale = Math.max(W / adImg.width, adH / adImg.height);
+    const drawW = adImg.width  * scale;
+    const drawH = adImg.height * scale;
+    const drawX = (W - drawW) / 2;
+    const drawY = yOffset + (adH - drawH) / 2;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, yOffset, W, adH);
+    ctx.clip();
+    ctx.drawImage(adImg, drawX, drawY, drawW, drawH);
+    ctx.restore();
+
+    const lineGrad = ctx.createLinearGradient(0, 0, W, 0);
+    lineGrad.addColorStop(0,   "rgba(255,180,0,0)");
+    lineGrad.addColorStop(0.2, "rgba(255,180,0,0.8)");
+    lineGrad.addColorStop(0.8, "rgba(255,180,0,0.8)");
+    lineGrad.addColorStop(1,   "rgba(255,180,0,0)");
+    ctx.fillStyle = lineGrad;
+    ctx.fillRect(0, yOffset, W, 3);
+
+    return;
+  }
+
+  const bg = ctx.createLinearGradient(0, yOffset, 0, yOffset + adH);
+  bg.addColorStop(0, "#0d1b4b");
+  bg.addColorStop(1, "#091230");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, yOffset, W, adH);
+
+  const lineGrad = ctx.createLinearGradient(0, 0, W, 0);
+  lineGrad.addColorStop(0,   "rgba(255,180,0,0)");
+  lineGrad.addColorStop(0.2, "rgba(255,180,0,1)");
+  lineGrad.addColorStop(0.8, "rgba(255,180,0,1)");
+  lineGrad.addColorStop(1,   "rgba(255,180,0,0)");
+
+  ctx.fillStyle = lineGrad;
+  ctx.fillRect(0, yOffset, W, 3);
+
+  ctx.save();
+  ctx.globalAlpha = 0.06;
+  ctx.fillStyle   = "#ffffff";
+  for (let x = 40; x < W; x += 60) {
+    for (let y = yOffset + 20; y < yOffset + adH - 20; y += 40) {
+      ctx.beginPath();
+      ctx.arc(x, y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.font         = "bold 52px English";
+  ctx.fillStyle    = "rgba(255,200,60,0.22)";
+  ctx.textAlign    = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("📢", W / 2, yOffset + adH / 2 - 8);
+  ctx.restore();
+
+  const line1    = "ADVERTISE WITH US";
+  const line2    = "Send us a message";
+  const LINE_GAP = 58;
+  const midY     = yOffset + adH / 2;
+
+  ctx.save();
+  ctx.textAlign    = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor  = "rgba(0,0,0,0.8)";
+  ctx.shadowBlur   = 14;
+
+  ctx.font      = "42px Malayalam, English";
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  fillTextBold(ctx, line1, W / 2, midY - LINE_GAP / 2, 42);
+
+  const goldGrad = ctx.createLinearGradient(0, midY, 0, midY + 50);
+  goldGrad.addColorStop(0, "#ffe566");
+  goldGrad.addColorStop(1, "#ffaa00");
+
+  ctx.font      = "44px Malayalam, English";
+  ctx.fillStyle = goldGrad;
+  fillTextBold(ctx, line2, W / 2, midY + LINE_GAP / 2, 44);
+
+  ctx.restore();
+
+  ctx.fillStyle = lineGrad;
+  ctx.fillRect(0, yOffset + adH - 3, W, 3);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// PHOTO  –  top of the poster (under the banner), fades into white
 // ═══════════════════════════════════════════════════════════════
 
 // cover-fit; the focus point (0..1) of the photo is kept in view
-function drawCover(ctx, item, x, y, w, h) {
-  const { img, focus } = item;
+function drawCover(ctx, img, x, y, w, h, focus = DEFAULT_FOCUS) {
   const scale = Math.max(w / img.width, h / img.height);
   const dw = img.width  * scale;
   const dh = img.height * scale;
@@ -205,301 +445,48 @@ function drawCover(ctx, item, x, y, w, h) {
   ctx.restore();
 }
 
-// 1 photo = full width · 2 photos = side by side · 3 photos = 1 left + 2 stacked right
-function drawBand(ctx, items, y, h, leftFrac) {
-  if (!items.length) return;
-  if (items.length === 1) {
-    drawCover(ctx, items[0], 0, y, W, h);
-    return;
-  }
-  const lw = Math.round((W - GAP) * leftFrac);
-  const rx = lw + GAP;
-  const rw = W - rx;
-  if (items.length === 2) {
-    drawCover(ctx, items[0], 0,  y, lw, h);
-    drawCover(ctx, items[1], rx, y, rw, h);
-  } else {
-    const hh = Math.floor((h - GAP) / 2);
-    drawCover(ctx, items[0], 0,  y,            lw, h);
-    drawCover(ctx, items[1], rx, y,            rw, hh);
-    drawCover(ctx, items[2], rx, y + hh + GAP, rw, h - hh - GAP);
-  }
-}
+function drawPhoto(ctx, img, focus, top) {
+  // photo runs from just under the banner down to where it has fully faded
+  drawCover(ctx, img, 0, top, W, FADE_END - top, focus);
 
-// black gradient strip: a0 at y0, a1 at y1
-function fadeStrip(ctx, y0, y1, a0, a1) {
-  const g = ctx.createLinearGradient(0, y0, 0, y1);
-  g.addColorStop(0,    `rgba(0,0,0,${a0})`);
-  g.addColorStop(0.5,  `rgba(0,0,0,${(a0 + a1) / 2})`);
-  g.addColorStop(1,    `rgba(0,0,0,${a1})`);
-  ctx.fillStyle = g;
-  ctx.fillRect(0, Math.min(y0, y1), W, Math.abs(y1 - y0));
+  // soft dark shade under the banner so the date stays readable
+  const s = ctx.createLinearGradient(0, top, 0, top + 130);
+  s.addColorStop(0, "rgba(0,0,0,0.38)");
+  s.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = s;
+  ctx.fillRect(0, top, W, 130);
+
+  // smooth (eased) fade: clear at FADE_START → 100 % background at FADE_END
+  const f = ctx.createLinearGradient(0, FADE_START, 0, FADE_END);
+  f.addColorStop(0.00, `rgba(${BG_RGB},0)`);
+  f.addColorStop(0.20, `rgba(${BG_RGB},0.10)`);
+  f.addColorStop(0.40, `rgba(${BG_RGB},0.34)`);
+  f.addColorStop(0.60, `rgba(${BG_RGB},0.66)`);
+  f.addColorStop(0.80, `rgba(${BG_RGB},0.92)`);
+  f.addColorStop(1.00, `rgba(${BG_RGB},1)`);
+  ctx.fillStyle = f;
+  ctx.fillRect(0, FADE_START, W, FADE_END - FADE_START + 2);
 }
 
 // ═══════════════════════════════════════════════════════════════
-// TITLE
-//
-//   newsItem.title        headline text (auto wrapped, balanced)
-//   newsItem.titleLines   force the lines. Each entry: string or {text, color}
-//                         color: "white" | "yellow" | any css colour
-//   newsItem.yellowLine   index of the yellow line (default: second from last)
-//   newsItem.uppercase    upper-case everything (English posts)
-//   newsItem.direction    { headLines, subLines } from the art director – joined into lines
-//
-//   Look: sizes alternate  small / BIG / small / BIG …  (centred, soft black shadow)
-//         colours: white lines + one yellow line (yellowLine index, default second from last)
-// ═══════════════════════════════════════════════════════════════
-
-function buildSpec(newsItem) {
-  const up = newsItem.uppercase === true;
-  const c  = (s) => cleanText(s, up);
-
-  // 1) lines chosen by the art director
-  const d = newsItem.direction;
-  if (d && Array.isArray(d.headLines) && d.headLines.length) {
-    const lines = [...d.headLines, ...(Array.isArray(d.subLines) ? d.subLines : [])]
-      .map((t) => ({ t: c(t) }))
-      .filter((l) => l.t)
-      .slice(0, MAX_LINES);
-    if (lines.length) return { fixed: lines };
-  }
-
-  // 2) lines forced by the caller
-  if (Array.isArray(newsItem.titleLines) && newsItem.titleLines.length) {
-    const lines = newsItem.titleLines
-      .map((x) => {
-        if (typeof x === "string") return { t: c(x) };
-        if (x && typeof x === "object") return { t: c(x.text), color: x.color };
-        return { t: "" };
-      })
-      .filter((l) => l.t)
-      .slice(0, MAX_LINES);
-    if (lines.length) return { fixed: lines };
-  }
-
-  // 3) plain title: wrapped automatically
-  const text = c(newsItem.title);
-  if (!text) return null;
-  return { words: wordsOf(text) };
-}
-
-// greedy wrap, then narrow the width as long as the line count stays the same
-// → lines of nearly equal width
-function wrapBalanced(ctx, words, size, maxW) {
-  if (!words.length) return [];
-  ctx.font = `${size}px ${FONT}`;
-  const space = ctx.measureText(" ").width;
-  const wlen  = words.map((w) => ctx.measureText(w).width);
-
-  const greedy = (limit) => {
-    const lines = [];
-    let cur = [words[0]], w = wlen[0];
-    for (let i = 1; i < words.length; i++) {
-      if (w + space + wlen[i] > limit) {
-        lines.push(cur.join(" "));
-        cur = [words[i]];
-        w = wlen[i];
-      } else {
-        cur.push(words[i]);
-        w += space + wlen[i];
-      }
-    }
-    lines.push(cur.join(" "));
-    return lines;
-  };
-
-  let best = greedy(maxW);
-  const n = best.length;
-  if (n < 2) return best;
-
-  let lo = maxW * 0.45, hi = maxW;
-  for (let i = 0; i < 14; i++) {
-    const mid = (lo + hi) / 2;
-    const l = greedy(mid);
-    if (l.length <= n) { best = l; hi = mid; } else { lo = mid; }
-  }
-  return best;
-}
-
-const textW = (ctx, t, size) => {
-  ctx.font = `${size}px ${FONT}`;
-  return ctx.measureText(t).width;
-};
-
-// which line is yellow?  explicit colours win; otherwise one line (second from last)
-function pickColors(lines, yellowLine) {
-  const hasColor = lines.some((l) => l.color);
-  if (hasColor) {
-    lines.forEach((l) => { if (!l.color) l.color = "white"; });
-    return;
-  }
-  const n = lines.length;
-  let yi = Number.isInteger(yellowLine) ? yellowLine : (n >= 3 ? n - 2 : 0);
-  yi = clamp(yi, 0, n - 1);
-  lines.forEach((l, i) => { l.color = i === yi ? "yellow" : "white"; });
-}
-
-function layoutTitle(ctx, spec, availH, yellowLine) {
-  let fallback = null;
-
-  for (let S = SIZE_MAX; S >= TEXT_MIN; S -= 2) {
-    const lines = spec.fixed
-      ? spec.fixed.map((l) => ({ ...l }))
-      : wrapBalanced(ctx, spec.words, S, TEXT_MAX_W).map((t) => ({ t }));
-
-    pickColors(lines, yellowLine);
-
-    // alternating sizes: line 1 small, line 2 big, line 3 small, line 4 big …
-    let ok = lines.length <= MAX_LINES;
-    let total = 0;
-    lines.forEach((l, i) => {
-      const big = i % 2 === 1;
-      l.size = big ? S : Math.round(S * SMALL_SCALE);
-      l.lh   = Math.round(l.size * LINE_H);
-      if (textW(ctx, l.t, l.size) > TEXT_MAX_W + 1) ok = false;
-      total += l.lh;
-    });
-
-    const layout = { lines, total, S };
-    fallback = layout;
-    if (ok && total <= availH) return layout;
-  }
-  return fallback || { lines: [], total: 0, S: TEXT_MIN };
-}
-
-// ── drawing ──────────────────────────────────────────────────
-
-function fillFor(color) {
-  const k = String(color || "white").toLowerCase();
-  if (k === "yellow") return YELLOW;
-  if (k === "white")  return WHITE;
-  return color;
-}
-
-function drawLine(ctx, ln, base) {
-  ctx.font = `${ln.size}px ${FONT}`;
-  const fill = fillFor(ln.color);
-
-  // soft drop shadow + a little extra weight from a thin same-colour stroke
-  ctx.save();
-  ctx.shadowColor   = "rgba(0,0,0,0.75)";
-  ctx.shadowBlur    = Math.round(ln.size * 0.14);
-  ctx.shadowOffsetY = Math.round(ln.size * 0.04);
-  ctx.lineWidth     = Math.max(1.2, ln.size * 0.02);
-  ctx.strokeStyle   = fill;
-  ctx.strokeText(ln.t, W / 2, base);
-  ctx.restore();
-
-  ctx.fillStyle = fill;
-  ctx.fillText(ln.t, W / 2, base);
-}
-
-function drawTitle(ctx, layout, top) {
-  ctx.save();
-  ctx.textAlign    = "center";
-  ctx.textBaseline = "alphabetic";
-  ctx.lineJoin     = "round";
-  ctx.miterLimit   = 2;
-
-  let y = top;
-  for (const ln of layout.lines) {
-    drawLine(ctx, ln, y + ln.lh / 2 + ln.size * 0.33);
-    y += ln.lh;
-  }
-  ctx.restore();
-}
-
-// ═══════════════════════════════════════════════════════════════
-// LOGO  –  small channel mark, bottom centre (over the bottom photos)
-//   newsItem.logo       image (url / path / data-URI / Buffer); default server/assets/logo.png
-//   newsItem.showLogo   false → no logo
-//   newsItem.logoPos    { x, y }  centre as fraction of the poster (default 0.47 / 0.93)
-//   newsItem.logoWidth  px width of an image logo (default 190)
-//   without an image → a small badge with the channel name is drawn
-// ═══════════════════════════════════════════════════════════════
-
-async function drawLogo(ctx, newsItem) {
-  if (newsItem.showLogo === false) return;
-
-  const pos = newsItem.logoPos || {};
-  const cx  = W * clamp(Number(pos.x) || 0.47, 0, 1);
-  const cy  = H * clamp(Number(pos.y) || 0.93, 0, 1);
-
-  // image logo
-  let src = newsItem.logo || null;
-  if (!src && fs.existsSync(LOGO_FILE)) src = LOGO_FILE;
-  if (src) {
-    const img = await loadPhoto(src);
-    if (img) {
-      const lw = Number(newsItem.logoWidth) || 190;
-      const lh = Math.round(lw * img.height / img.width);
-      ctx.save();
-      ctx.shadowColor = "rgba(0,0,0,0.6)";
-      ctx.shadowBlur  = 10;
-      ctx.drawImage(img, Math.round(cx - lw / 2), Math.round(cy - lh / 2), lw, lh);
-      ctx.restore();
-      return;
-    }
-  }
-
-  // text badge
-  const name = String(newsItem.brandName || newsItem.credit || BRAND_NAME || "").trim();
-  if (!name) return;
-
-  ctx.save();
-  ctx.font = `26px ${FONT}`;
-  setSpacing(ctx, 1.5);
-  const tw = ctx.measureText(name).width;
-  const w = Math.round(tw + 44), h = 46;
-  const x = Math.round(cx - w / 2), y = Math.round(cy - h / 2);
-
-  ctx.shadowColor = "rgba(0,0,0,0.6)";
-  ctx.shadowBlur  = 12;
-  rrect(ctx, x, y, w, h, 8);
-  ctx.fillStyle = "rgba(10,10,14,0.88)";
-  ctx.fill();
-  ctx.shadowColor = "transparent";
-
-  ctx.lineWidth   = 1.4;
-  ctx.strokeStyle = "rgba(255,255,255,0.75)";
-  ctx.stroke();
-
-  // red strip under the name
-  ctx.fillStyle = CRIMSON;
-  ctx.fillRect(x + 14, y + h - 9, w - 28, 4);
-
-  ctx.textAlign    = "center";
-  ctx.textBaseline = "alphabetic";
-  ctx.fillStyle    = WHITE;
-  ctx.fillText(name, cx, y + 28);
-  setSpacing(ctx, 0);
-  ctx.restore();
-}
-
-// ═══════════════════════════════════════════════════════════════
-// TOP BANNER  –  "BIG | BREAKING"  (full poster width, edge to edge)
+// TOP BANNER  –  "BIG | BREAKING"  (full poster width, edge to edge)  — KEPT
 //   newsItem.showBanner    false → no banner
 //   newsItem.bannerLeft    yellow word   (default "BIG")
 //   newsItem.bannerRight   white word    (default "BREAKING")
-//   newsItem.bannerY       top offset px (default 0)
-//   newsItem.bannerHeight  px            (default 150)
+//   newsItem.bannerHeight  px            (default 11 % of the poster height)
 // ═══════════════════════════════════════════════════════════════
 
-function drawBanner(ctx, newsItem) {
-  if (newsItem.showBanner === false) return;
+function drawBanner(ctx, newsItem, BH) {
   const left  = cleanText(newsItem.bannerLeft  ?? "BIG", true);
   const right = cleanText(newsItem.bannerRight ?? "BREAKING", true);
   if (!left && !right) return;
 
-  const BH = Number(newsItem.bannerHeight) || 150;
-  const Y  = Number.isFinite(Number(newsItem.bannerY)) ? Number(newsItem.bannerY) : 0;
-
+  const Y = 0;
   const both   = !!(left && right);
-  const leftW  = both ? Math.round(W * 0.296) : (left ? W : 0);   // dark box ≈ 30 % of the width
+  const leftW  = both ? Math.round(W * 0.296) : (left ? W : 0);
   const rightX = leftW;
   const rightW = W - leftW;
 
-  // tall letters; each word is then stretched sideways to fill its box
   const size = Math.round(BH * 0.80);
   const w1 = left  ? textW(ctx, left,  size) : 1;
   const w2 = right ? textW(ctx, right, size) : 1;
@@ -563,107 +550,411 @@ function drawBanner(ctx, newsItem) {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// DATE  –  small white text over the photo, top-left
+//   newsItem.showDate false → hidden
+//   newsItem.date           text (default: today, DD.MM.YYYY)
+// ═══════════════════════════════════════════════════════════════
+
+function drawDate(ctx, newsItem, top, hasPhoto) {
+  if (newsItem.showDate === false) return;
+  const text = String(newsItem.date || todayDate());
+
+  ctx.save();
+  ctx.textAlign    = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.font         = `34px ${FONT}`;
+  if (hasPhoto) {
+    ctx.shadowColor = "rgba(0,0,0,0.55)";
+    ctx.shadowBlur  = 8;
+    ctx.fillStyle   = WHITE;
+  } else {
+    ctx.fillStyle   = "#555555";
+  }
+  ctx.fillText(text, 34, top + 54);
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════════
+// TITLE
+//
+//   newsItem.title         headline text (auto wrapped into balanced lines)
+//   newsItem.titleLines    force the lines. Each entry: string or {text, color}
+//                          color: "red" | "black" | "white" | "yellow" | any css colour
+//   newsItem.redLines      array of line indexes that are red (0-based) – overrides the default
+//   newsItem.uppercase     upper-case everything (English posts)
+//   newsItem.direction     { headLines, subLines } from the art director
+//                          → headLines = big RED, subLines = smaller BLACK
+//
+//   Default: first half of the lines red (big), the rest black (smaller)
+//     1 line → R     2 lines → R K     3 lines → R R K     4 lines → R R K K
+// ═══════════════════════════════════════════════════════════════
+
+function defaultRed(n) {
+  const redCount = Math.max(1, Math.ceil(n / 2));
+  return Array.from({ length: n }, (_, i) => i < redCount);
+}
+
+function buildSpec(newsItem) {
+  const up = newsItem.uppercase === true;
+  const c  = (s) => cleanText(s, up);
+
+  let fixed = null;
+
+  // 1) lines chosen by the art director
+  const d = newsItem.direction;
+  if (d && Array.isArray(d.headLines) && d.headLines.length) {
+    fixed = [
+      ...d.headLines.map((t) => ({ t: c(t), color: "red" })),
+      ...(Array.isArray(d.subLines) ? d.subLines : []).map((t) => ({ t: c(t), color: "black" })),
+    ].filter((l) => l.t);
+  }
+
+  // 2) lines forced by the caller
+  if (!fixed && Array.isArray(newsItem.titleLines) && newsItem.titleLines.length) {
+    fixed = newsItem.titleLines
+      .map((x) => {
+        if (typeof x === "string") return { t: c(x) };
+        if (x && typeof x === "object") return { t: c(x.text), color: x.color };
+        return { t: "" };
+      })
+      .filter((l) => l.t);
+  }
+
+  if (fixed && fixed.length) return { fixed: fixed.slice(0, MAX_LINES) };
+
+  // 3) plain title: wrapped automatically
+  const text = c(newsItem.title);
+  if (!text) return null;
+  return { words: wordsOf(text) };
+}
+
+// greedy wrap, then narrow the width as long as the line count stays the same
+// → lines of nearly equal width
+function wrapBalanced(ctx, words, size, maxW) {
+  if (!words.length) return [];
+  ctx.font = `${size}px ${FONT}`;
+  const space = ctx.measureText(" ").width;
+  const wlen  = words.map((w) => ctx.measureText(w).width);
+
+  const greedy = (limit) => {
+    const lines = [];
+    let cur = [words[0]], w = wlen[0];
+    for (let i = 1; i < words.length; i++) {
+      if (w + space + wlen[i] > limit) {
+        lines.push(cur.join(" "));
+        cur = [words[i]];
+        w = wlen[i];
+      } else {
+        cur.push(words[i]);
+        w += space + wlen[i];
+      }
+    }
+    lines.push(cur.join(" "));
+    return lines;
+  };
+
+  let best = greedy(maxW);
+  const n = best.length;
+  if (n < 2) return best;
+
+  let lo = maxW * 0.45, hi = maxW;
+  for (let i = 0; i < 14; i++) {
+    const mid = (lo + hi) / 2;
+    const l = greedy(mid);
+    if (l.length <= n) { best = l; hi = mid; } else { lo = mid; }
+  }
+  return best;
+}
+
+const isRed    = (color) => String(color || "").toLowerCase() === "red";
+const isBlack  = (color) => String(color || "").toLowerCase() === "black";
+const isWhite  = (color) => String(color || "").toLowerCase() === "white";
+const isYellow = (color) => String(color || "").toLowerCase() === "yellow";
+// smaller lines = everything that is not a big red/yellow headline line
+const isSmall  = (color) => isBlack(color) || isWhite(color);
+
+function assignColors(lines, redLines) {
+  // explicit colours on any line → keep them, others default to red
+  if (lines.some((l) => l.color)) {
+    lines.forEach((l) => { if (!l.color) l.color = "red"; });
+    return;
+  }
+  const flags = Array.isArray(redLines)
+    ? lines.map((_, i) => redLines.includes(i))
+    : defaultRed(lines.length);
+  lines.forEach((l, i) => { l.color = flags[i] ? "red" : "black"; });
+}
+
+function layoutTitle(ctx, spec, availH, redLines) {
+  let fallback = null;
+
+  for (let S = SIZE_MAX; S >= TEXT_MIN; S -= 2) {
+    const smallS = Math.max(20, Math.round(S * SMALL_SCALE));
+
+    // auto text is wrapped at a size between the two so both kinds of line fit
+    const lines = spec.fixed
+      ? spec.fixed.map((l) => ({ ...l }))
+      : wrapBalanced(ctx, spec.words, Math.round((S + smallS) / 2), TEXT_MAX_W).map((t) => ({ t }));
+
+    assignColors(lines, redLines);
+
+    let ok = lines.length <= MAX_LINES;
+    let total = 0;
+    for (const l of lines) {
+      l.size = isSmall(l.color) ? smallS : S;
+      l.lh   = Math.round(l.size * LINE_H);
+      // the extra bold stroke widens each line a little → keep room for it
+      if (textW(ctx, l.t, l.size) + l.size * BOLD_STROKE > TEXT_MAX_W + 1) ok = false;
+      total += l.lh;
+    }
+
+    const layout = { lines, total, S };
+    fallback = layout;
+    if (ok && total <= availH) return layout;
+  }
+  return fallback || { lines: [], total: 0, S: TEXT_MIN };
+}
+
+// ── drawing ──────────────────────────────────────────────────
+
+function fillFor(color) {
+  if (isRed(color))    return RED;
+  if (isBlack(color))  return BLACK;
+  if (isWhite(color))  return WHITE;
+  if (isYellow(color)) return YELLOW;
+  return color;
+}
+
+function drawLine(ctx, ln, base) {
+  ctx.font = `${ln.size}px ${FONT}`;
+  const fill  = fillFor(ln.color);
+  const black = isBlack(ln.color);
+
+  // 1) light outline → clean edge where the text crosses the photo (thinner for black lines)
+  ctx.save();
+  ctx.lineWidth   = Math.max(3, ln.size * (black ? 0.05 : RIM_STROKE));
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.strokeText(ln.t, W / 2, base);
+  ctx.restore();
+
+  // 2) same-colour stroke → extra weight (black lines use the lower value)
+  const w = ln.size * (black ? BLACK_STROKE : BOLD_STROKE);
+  if (w > 0.5) {
+    ctx.save();
+    ctx.lineWidth   = w;
+    ctx.strokeStyle = fill;
+    ctx.strokeText(ln.t, W / 2, base);
+    ctx.restore();
+  }
+
+  // 3) the fill itself
+  ctx.fillStyle = fill;
+  ctx.fillText(ln.t, W / 2, base);
+}
+
+function drawTitle(ctx, layout, top) {
+  ctx.save();
+  ctx.textAlign    = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.lineJoin     = "round";
+  ctx.miterLimit   = 2;
+
+  let y = top;
+  for (const ln of layout.lines) {
+    drawLine(ctx, ln, y + ln.lh / 2 + ln.size * 0.33);
+    y += ln.lh;
+  }
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════════
+// FOOTER  –  cyan bar at the bottom edge of the poster (rounded top corners)
+//   newsItem.showFooter  false → no footer
+//   newsItem.footerText  text in the bar (default brandName / credit / BRAND_NAME)
+// ═══════════════════════════════════════════════════════════════
+
+function drawFooter(ctx, newsItem, footerH) {
+  if (!footerH) return;
+  const text = String(newsItem.footerText || newsItem.brandName || newsItem.credit || BRAND_NAME || "").trim();
+
+  ctx.save();
+  ctx.textAlign    = "center";
+  ctx.textBaseline = "alphabetic";
+
+  let size = 40;
+  const maxTextW = W * 0.86 - 90;
+  let tw = textW(ctx, text, size);
+  if (tw > maxTextW) { size = Math.max(20, Math.floor(size * maxTextW / tw)); tw = textW(ctx, text, size); }
+
+  const barW = clamp(tw + 90, W * 0.52, W * 0.92);
+  const barX = Math.round((W - barW) / 2);
+  const barY = H - footerH;
+
+  // keep the bar inside the poster area (the ad strip starts at y = H)
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.clip();
+
+  // extends past the poster bottom so only the top corners look rounded
+  const g = ctx.createLinearGradient(0, barY, 0, H);
+  g.addColorStop(0, "#1cc6ff");
+  g.addColorStop(1, "#0aaeea");
+  ctx.fillStyle = g;
+  rrect(ctx, barX, barY, barW, footerH + 40, 22);
+  ctx.fill();
+
+  if (text) {
+    ctx.font      = `${size}px ${FONT}`;
+    ctx.fillStyle = WHITE;
+    ctx.fillText(text, W / 2, barY + footerH / 2 + size * 0.34 + 4);
+  }
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════════
 // MAIN
 //
 //   newsItem options:
-//     title / titleLines / yellowLine / uppercase / direction   (see TITLE)
-//     images        1–4 photos, distributed automatically:
-//                     1 → the SAME photo top and bottom (upper part / lower part)
-//                         (sameImage: false → top only)
-//                     2 → 1 top, 1 bottom
-//                     3 → 2 top, 1 bottom
-//                     4 → 2 top, 2 bottom
-//     image         single photo (same as images: [image])
-//     topImages     force the photos of the top band    (1–3)
-//     bottomImages  force the photos of the bottom band (1–3)
-//     focuses       [{x,y}, …] focus point per photo, order: top photos then bottom photos
-//     showPhoto false  no photos (black poster with title only)
-//     showBanner / bannerLeft / bannerRight / bannerY            (see TOP BANNER)
-//     logo / showLogo / logoPos / logoWidth / brandName     (see LOGO)
+//     title / titleLines / redLines / uppercase / direction      (see TITLE)
+//     image            news photo (url / path / data-URI / Buffer); images[0] also works
+//     focus {x,y}      point of the photo that must stay visible (0..1)
+//     showPhoto false  no photo (plain light poster with the caption only)
+//     showBanner / bannerLeft / bannerRight / bannerHeight        (see TOP BANNER)
+//     showDate / date                                             (see DATE)
+//     showFooter / footerText                                     (see FOOTER)
+//     adBannerUrl, adResourceType ("image" | "video")             (AD STRIP, BELOW the poster)
 // ═══════════════════════════════════════════════════════════════
 
 async function createNewsPoster(newsItem) {
-  const canvas = createCanvas(W, H);
-  const ctx    = canvas.getContext("2d");
 
-  // ── which photo goes where ──
-  const all = [];
-  if (Array.isArray(newsItem.images)) all.push(...newsItem.images.filter(Boolean));
-  if (!all.length && newsItem.image) all.push(newsItem.image);
+  // ── Ad pipeline (same as the other poster file) ─────────────
+  const hasAdUrl  = Boolean(newsItem.adBannerUrl);
+  const isVideoAd = newsItem.adResourceType === "video";
+  let   adImg     = null;
+  let   actualAdH = DEFAULT_AD_H;
+  let   liveAdVideoUrl = null;
 
-  let topSrc = [], botSrc = [];
-  if (newsItem.showPhoto !== false) {
-    if (newsItem.topImages || newsItem.bottomImages) {
-      topSrc = (newsItem.topImages    || []).filter(Boolean).slice(0, 3);
-      botSrc = (newsItem.bottomImages || []).filter(Boolean).slice(0, 3);
-    } else if (all.length === 1) {
-      topSrc = all.slice(0, 1);
-      if (newsItem.sameImage !== false) botSrc = all.slice(0, 1);   // same photo up and down
-    } else if (all.length === 2) {
-      topSrc = [all[0]];
-      botSrc = [all[1]];
-    } else if (all.length === 3) {
-      topSrc = all.slice(0, 2);
-      botSrc = all.slice(2, 3);
-    } else if (all.length >= 4) {
-      topSrc = all.slice(0, 2);
-      botSrc = all.slice(2, 4);
+  if (hasAdUrl && !isVideoAd) {
+    try {
+      console.log("[Ad] Loading image banner:", newsItem.adBannerUrl);
+      const jpegBuf = await fetchAsJpegBuffer(newsItem.adBannerUrl);
+      adImg         = await loadImage(jpegBuf);
+      actualAdH     = computeAdHeight(adImg);
+      console.log(`[Ad] Image banner loaded: ${adImg.width}x${adImg.height}px, strip: ${actualAdH}px`);
+    } catch (err) {
+      console.error("[Ad] Image banner load failed:", err.message);
     }
   }
 
-  const fAll = Array.isArray(newsItem.focuses) ? newsItem.focuses : [];
-  let topIt, botIt;
-  if (topSrc.length === 1 && botSrc.length === 1 && topSrc[0] === botSrc[0]) {
-    // one photo used twice: load once, show upper part on top and lower part at the bottom
-    const one = await loadList(topSrc, [], SAME_FOCUS_TOP);
-    const mk = (f, def) => ({
-      img: one.length ? one[0].img : null,
-      focus: { x: clamp(Number(f && f.x) || def.x, 0, 1), y: clamp(Number(f && f.y) || def.y, 0, 1) },
-    });
-    topIt = one.length ? [mk(fAll[0], SAME_FOCUS_TOP)]    : [];
-    botIt = one.length ? [mk(fAll[1], SAME_FOCUS_BOTTOM)] : [];
-  } else {
-    topIt = await loadList(topSrc, fAll.slice(0, topSrc.length), FOCUS_TOP);
-    botIt = await loadList(botSrc, fAll.slice(topSrc.length), FOCUS_BOTTOM);
+  if (!adImg && hasAdUrl && isVideoAd) {
+    let tmpVidPath = null;
+    try {
+      console.log("[Ad] Probing video banner dimensions:", newsItem.adBannerUrl);
+      tmpVidPath     = path.join(os.tmpdir(), `ad_video_${Date.now()}.mp4`);
+      const vidBuf   = await fetchBuffer(newsItem.adBannerUrl);
+      fs.writeFileSync(tmpVidPath, vidBuf);
+
+      const frameBuf = await extractVideoFrame(tmpVidPath, 1);
+      if (frameBuf) {
+        const probeImg = await loadImage(frameBuf);
+        actualAdH      = computeAdHeight(probeImg);
+        console.log(`[Ad] Video banner probed: ${probeImg.width}x${probeImg.height}px, strip: ${actualAdH}px`);
+      } else {
+        console.warn("[Ad] Video banner probe returned null — using default height");
+      }
+      liveAdVideoUrl = newsItem.adBannerUrl;
+    } catch (err) {
+      console.error("[Ad] Video banner probe failed:", err.message);
+      liveAdVideoUrl = newsItem.adBannerUrl;
+    } finally {
+      if (tmpVidPath) {
+        try { fs.unlinkSync(tmpVidPath); } catch { /* ignore */ }
+      }
+    }
   }
 
-  const hasTop = topIt.length > 0;
-  const hasBot = botIt.length > 0;
+  if (!adImg && !liveAdVideoUrl) {
+    console.log("[Ad] Using local video fallback (live composite):", FALLBACK_VIDEO_PATH);
+    try {
+      const frameBuf = await extractVideoFrame(FALLBACK_VIDEO_PATH, 1);
+      if (frameBuf) {
+        const probeImg = await loadImage(frameBuf);
+        actualAdH      = computeAdHeight(probeImg);
+        console.log(`[Ad] Local fallback probed: ${probeImg.width}x${probeImg.height}px, strip: ${actualAdH}px`);
+      } else {
+        console.warn("[Ad] Local fallback probe returned null — using default height");
+        actualAdH = DEFAULT_AD_H;
+      }
+      liveAdVideoUrl = FALLBACK_VIDEO_PATH;
+    } catch (err) {
+      console.error("[Ad] Local fallback error:", err.message);
+      actualAdH = DEFAULT_AD_H;
+    }
+  }
 
-  // ── 1. black background ──
+  // with a live video ad the strip is added later (video composite, ad at the BOTTOM) → canvas = poster only
+  // with a static ad the strip is drawn here at the bottom → canvas = poster + strip
+  const canvasH = liveAdVideoUrl ? H : H + actualAdH;
+  console.log(`[Canvas] poster=${H}px  adStrip=${actualAdH}px (bottom)  liveVideoAd=${!!liveAdVideoUrl}  canvasH=${canvasH}px`);
+
+  const canvas = createCanvas(W, canvasH);
+  const ctx    = canvas.getContext("2d");
+
+  // ── Poster ──────────────────────────────────────────────────
+
+  // photo
+  const src = (Array.isArray(newsItem.images) && newsItem.images.find(Boolean)) || newsItem.image || null;
+  let photo = null;
+  if (newsItem.showPhoto !== false && src) photo = await loadPhoto(src);
+  const hasPhoto = !!photo;
+
+  const f = newsItem.focus || (newsItem.direction && newsItem.direction.focus) || DEFAULT_FOCUS;
+  const focus = {
+    x: clamp(Number(f.x) || DEFAULT_FOCUS.x, 0, 1),
+    y: clamp(Number(f.y) || DEFAULT_FOCUS.y, 0, 1),
+  };
+
+  // banner height (0 = no banner)
+  const bannerH   = newsItem.showBanner === false ? 0 : (Number(newsItem.bannerHeight) || BANNER_H);
+  const footerH   = newsItem.showFooter === false ? 0 : FOOTER_H;
+  const footerTop = H - footerH;
+
+  // 1. light background (poster area only)
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, W, H);
 
-  // ── 2. photo bands ──
-  if (hasTop) {
-    drawBand(ctx, topIt, 0, TOP_H, TOP_SPLIT);
-    fadeStrip(ctx, TOP_H - FADE_TOP, TOP_H + 1, 0, 1);          // fade into black
-  }
-  if (hasBot) {
-    drawBand(ctx, botIt, BOTTOM_Y, H - BOTTOM_Y, BOTTOM_SPLIT);
-    fadeStrip(ctx, BOTTOM_Y - 1, BOTTOM_Y + FADE_BOTTOM, 1, 0); // fade out of black
-  }
+  // 2. photo under the banner, fading into the background
+  if (hasPhoto) drawPhoto(ctx, photo, focus, bannerH);
 
-  // ── 3. title – centred between the two bands ──
+  // 3. banner + date
+  if (bannerH) drawBanner(ctx, newsItem, bannerH);
+  drawDate(ctx, newsItem, bannerH, hasPhoto);
+
+  // 4. title – HUGE bold red lines, lighter black lines, down to the footer
   const spec = buildSpec(newsItem);
   if (spec) {
-    const areaTop    = hasTop ? TOP_H - TEXT_PAD_TOP : 120;
-    const areaBottom = hasBot ? BOTTOM_Y + TEXT_PAD_BOT : H - 60;
+    const areaTop    = hasPhoto ? Math.max(TITLE_TOP, bannerH + 40) : bannerH + 60;
+    const areaBottom = footerTop - TITLE_BOTTOM_GAP;
     const availH     = Math.max(200, areaBottom - areaTop);
-    const layout     = layoutTitle(ctx, spec, availH, newsItem.yellowLine);
+    const layout     = layoutTitle(ctx, spec, availH, newsItem.redLines);
     const top        = areaTop + Math.max(0, Math.round((availH - layout.total) / 2));
     drawTitle(ctx, layout, top);
   }
 
-  // ── 4. top banner + logo ──
-  drawBanner(ctx, newsItem);
-  await drawLogo(ctx, newsItem);
+  // 5. footer bar
+  drawFooter(ctx, newsItem, footerH);
 
+  // ── Reset ───────────────────────────────────────────────────
   ctx.textAlign    = "left";
   ctx.textBaseline = "alphabetic";
 
+  // ── Ad strip (static, BELOW the poster) ─────────────────────
+  if (!liveAdVideoUrl) {
+    drawAdStrip(ctx, adImg, H, actualAdH);
+  }
+
   const buffer = await canvasToBuffer(canvas, "image/png");
-  return { type: "image", buffer, liveAdVideoUrl: null, adH: 0 };
+  return { type: "image", buffer, liveAdVideoUrl, adH: actualAdH, adPosition: "bottom" };
 }
 
 module.exports = { createNewsPoster, toNodeBuffer, loadPhoto };
