@@ -44,8 +44,12 @@ try {
 
 const OUT_W = 520;
 
-// Where the ad video goes: "top" (default) = above the poster, "bottom" = below it
-const DEFAULT_AD_POSITION = "top";
+// Where the ad video goes:
+//   "bottom" = below the poster (default)
+//   "top"    = above the poster
+//   "none"   = NO ad video, poster only
+const DEFAULT_AD_POSITION = "none";
+const VALID_AD_POSITIONS  = ["top", "bottom", "none"];
 
 // ─────────────────────────────────────────────────────────────
 // HELPERS
@@ -85,6 +89,18 @@ function cleanupFiles(...files) {
   }
 }
 
+/**
+ * Decide where the ad goes: "top" | "bottom" | "none".
+ *   opts.adPosition  "top" | "bottom" | "none"
+ *   opts.showAd      false  → same as "none"
+ *   anything else   → DEFAULT_AD_POSITION
+ */
+function resolveAdPosition(opts = {}) {
+  if (opts.showAd === false) return "none";
+  const p = String(opts.adPosition || "").toLowerCase();
+  return VALID_AD_POSITIONS.includes(p) ? p : DEFAULT_AD_POSITION;
+}
+
 // ─────────────────────────────────────────────────────────────
 // STEP 1 — IMAGE → VIDEO
 // ─────────────────────────────────────────────────────────────
@@ -119,6 +135,7 @@ function renderImageClip(imgPath, vidPath, outH) {
 // Uses FFmpeg filter_complex vstack to produce a single MP4:
 //   adPosition "top"    → ad video (looped to 7 s) on TOP, poster clip below
 //   adPosition "bottom" → poster clip on top, ad video below
+// (adPosition "none" never reaches this function – no ad is added)
 // ─────────────────────────────────────────────────────────────
 
 function stackVideos(posterVidPath, adVidPath, outPath, outW, posterH, adH, adPosition = DEFAULT_AD_POSITION) {
@@ -128,7 +145,7 @@ function stackVideos(posterVidPath, adVidPath, outPath, outW, posterH, adH, adPo
     // ordering is ambiguous when chaining multiple inputs, so we use spawn.
 
     // vstack puts the FIRST listed stream on top
-    const stackOrder = adPosition === "bottom" ? "[poster][ad]" : "[ad][poster]";
+    const stackOrder = adPosition === "top" ? "[ad][poster]" : "[poster][ad]";
 
     const args = [
       "-y",
@@ -194,14 +211,17 @@ function stackVideos(posterVidPath, adVidPath, outPath, outW, posterH, adH, adPo
 
 /**
  * Convert an image (file path OR Buffer/ArrayBuffer) to an MP4 video.
- * Optionally composites a live ad video ABOVE the poster using FFmpeg vstack.
+ * Optionally composites a live ad video above OR below the poster (FFmpeg vstack),
+ * or adds no ad at all.
  *
  * @param {string|Buffer|ArrayBuffer} imgInput    - image file path or raw bytes
  * @param {string}                    vidPath     - output .mp4 path
  * @param {object}                    [opts]      - optional compositing options
  * @param {string}                    [opts.adVideoInput] - URL or local path of the ad video
- * @param {number}                    [opts.adH]          - pixel height of the ad strip at output scale
- * @param {"top"|"bottom"}            [opts.adPosition]   - where the ad video goes (default "top")
+ *                                                          (no ad video given → poster only)
+ * @param {"top"|"bottom"|"none"}     [opts.adPosition]   - where the ad video goes (default "bottom");
+ *                                                          "none" = poster only, ad video ignored
+ * @param {boolean}                   [opts.showAd]       - false → same as adPosition "none"
  * @returns {Promise<string>}                     - resolves with vidPath
  */
 async function convertImageToVideo(imgInput, vidPath, opts = {}) {
@@ -237,10 +257,12 @@ async function convertImageToVideo(imgInput, vidPath, opts = {}) {
     console.log(`📐 Poster: ${width}x${height} → ${OUT_W}x${OUT_H}`);
 
     const { adVideoInput } = opts;
-    const adPosition = opts.adPosition === "bottom" ? "bottom" : DEFAULT_AD_POSITION;
+    const adPosition = resolveAdPosition(opts);
 
-    if (!adVideoInput) {
-      // ── No ad video — simple image → video ──────────────
+    // ── No ad wanted (adPosition "none" / showAd false) OR no ad video given ──
+    //    → simple image → video, poster only
+    if (adPosition === "none" || !adVideoInput) {
+      if (adPosition === "none") console.log("🚫 Ad disabled — poster only");
       await renderImageClip(imgPath, vidPath, OUT_H);
       console.log("🎉 Final video created:", vidPath);
       return vidPath;
@@ -290,7 +312,7 @@ async function convertImageToVideo(imgInput, vidPath, opts = {}) {
     });
     console.log(`📐 Ad strip at output scale: ${OUT_W}x${adH_scaled} (${adPosition})`);
 
-    // Step 4: FFmpeg vstack — looped ad video on TOP, poster clip below
+    // Step 4: FFmpeg vstack — looped ad video on TOP or BOTTOM of the poster clip
     await stackVideos(tmpPosterVid, adPath, vidPath, OUT_W, OUT_H, adH_scaled, adPosition);
 
     console.log("🎉 Final composited video created:", vidPath);
@@ -306,4 +328,4 @@ async function convertImageToVideo(imgInput, vidPath, opts = {}) {
   }
 }
 
-module.exports = { convertImageToVideo, stackVideos, toNodeBuffer };
+module.exports = { convertImageToVideo, stackVideos, toNodeBuffer, resolveAdPosition };
