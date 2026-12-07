@@ -1,18 +1,15 @@
 // ═══════════════════════════════════════════════════════════════
 // GEMINI TYPESETTER  (geminiArtDirector.js)
 //
-// The title is NOT rewritten, with ONE exception: when it is too long for the
-// design (more than GEMINI_DIRECTOR_MAX_WORDS words, default 18), Gemini writes a
-// SHORT, meaning-preserving version (about 13 words). That rewrite is checked hard
-// (no new numbers, no new English words, same script, most words must come from
-// the original) and is dropped if it fails - then the original title is used.
-// Titles that are not too long keep every word exactly as written.
+// The title is NEVER rewritten or shortened. Every word stays exactly as written.
 //
-// For the crimson news poster (photo on top, BIG YELLOW headline,
-// glowing divider, WHITE outlined sub-lines) Gemini decides:
+// For the "Flash Keralam" news poster (black top with the title, photo below)
+// Gemini decides:
 //
-//   1. LAYOUT  which words are the YELLOW headline, which words are the WHITE
-//              sub-lines, and where each block breaks into lines.
+//   1. LAYOUT  where the title splits into two MEANINGFUL parts, read top → bottom:
+//                WHITE part (top)    = lead-in clause (cause / setup / first sentence)
+//                YELLOW part (below) = the BIG headline (main outcome / punchline)
+//              and where each part breaks into lines.
 //   2. FOCUS   the point of the photo that must stay visible when cropped.
 //
 // SAFETY: Gemini answers with NUMBERS ONLY (word counts per line).
@@ -22,15 +19,18 @@
 //
 // getDirection() returns null on ANY problem. It never throws.
 //
+// USE:
+//   const direction = await getDirection(newsItem);
+//   const poster    = await createNewsPoster({ ...newsItem, direction });
+//
+// RESULT:
+//   { leadLines:[...white], headLines:[...yellow], subLines:[...white (alias)],
+//     leadText, headText, subText, focus:{x,y}, rewritten:true }
+//
 // ENV:
 //   GEMINI_API_KEY            one key, or several separated by commas
 //   GEMINI_DIRECTOR_ENABLED   "false" switches Gemini off completely
-//   GEMINI_DIRECTOR_LAYOUT    "false" = Gemini may not choose the yellow/white split
-//   GEMINI_DIRECTOR_SHORTEN   "false" = never shorten long titles
-//   GEMINI_DIRECTOR_MAX_WORDS    longer titles get shortened, default 18
-//   GEMINI_DIRECTOR_TARGET_WORDS wanted length of the short title, default 13
-//   newsItem.aiShorten = false   never shorten this title
-//   newsItem.maxWords  = number  per-title limit instead of the env value
+//   GEMINI_DIRECTOR_LAYOUT    "false" = Gemini may not choose the white/yellow split
 //   GEMINI_DIRECTOR_MODELS    default "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash,gemini-3.8-flash"
 //   GEMINI_DIRECTOR_TIMEOUT_MS  per request, default 30000
 //   GEMINI_DIRECTOR_TOTAL_MS    all models together, default 75000
@@ -44,10 +44,10 @@ try { require("dotenv").config(); } catch { /* dotenv optional here */ }
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
 // Layout limits (they only shape line breaks; the words never change).
-const HEAD_MAX_LINES = 5;   // yellow block
-const SUB_MAX_LINES  = 3;   // white block
+const LEAD_MAX_LINES = 3;   // white block (top)
+const HEAD_MAX_LINES = 4;   // yellow block (below)
 const LINE_MAX_WORDS = 4;
-const LINE_MAX_CHARS = 34;  // a multi-word line longer than this is rejected
+const LINE_MAX_CHARS = 30;  // a multi-word line longer than this is rejected
 const TOTAL_BUDGET_MS = Number(process.env.GEMINI_DIRECTOR_TOTAL_MS) || 75000;
 
 // ── Config helpers ───────────────────────────────────────────
@@ -100,6 +100,26 @@ function isRateLimit(status, body) {
          msg.includes("quota") || msg.includes("rate limit");
 }
 
+// Pause / skip a key or model after an error
+function noteError(e, key, model) {
+  if (e.rateLimited) {
+    // Short per-minute limit → wait what Google says; otherwise assume daily quota
+    const wait = e.retryMs && e.retryMs <= 10 * 60 * 1000 ? e.retryMs + 1000 : 30 * 60 * 1000;
+    cooldownUntil.set(`${key}|${model}`, Date.now() + wait);
+    console.warn(`[Director] Rate limit on ${model} — paused ${Math.round(wait / 1000)}s`);
+  } else if (e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504) {
+    // Google is overloaded (not a key problem): pause this model briefly, try the next
+    cooldownUntil.set(`${key}|${model}`, Date.now() + 20 * 1000);
+    console.warn(`[Director] ${model} overloaded (${e.status}) — trying next model`);
+  } else if (e.status === 404 || e.status === 400) {
+    // Model not available / request shape not supported → skip this model for a while
+    deadModels.set(model, Date.now() + 10 * 60 * 1000);
+    console.warn(`[Director] ${model} unavailable: ${e.message}`);
+  } else {
+    console.warn(`[Director] ${model} failed: ${e.message} — trying next model`);
+  }
+}
+
 // ── Small result cache (same title + photo + mode = same direction) ──
 const CACHE_MAX = 300;
 const cache = new Map();
@@ -120,13 +140,13 @@ function getTitleText(newsItem) {
   return String(newsItem.title || "").replace(/\s+/g, " ").trim();
 }
 
-// True when the caller supplies the lower (white) text themselves
+// True when the caller supplies the lower text themselves
 function hasExplicitSub(newsItem) {
   const s = newsItem.subtitle || newsItem.subTitleLines;
   return Array.isArray(s) ? s.some(Boolean) : Boolean(s && String(s).trim());
 }
 
-// May Gemini choose the yellow/white split + line breaks?
+// May Gemini choose the white/yellow split + line breaks?
 // Not when the caller already decided (subtitle, fixed titleLines, "|" in the title).
 function layoutAllowed(newsItem) {
   if (process.env.GEMINI_DIRECTOR_LAYOUT === "false") return false;
@@ -144,18 +164,22 @@ async function loadImageBuffer(image) {
     return Buffer.from(image.slice(image.indexOf(",") + 1), "base64");
   }
   if (/^https?:\/\//i.test(image)) {
-    const res = await fetch(image, { signal: AbortSignal.timeout(10000) });
+    const res = await fetch(image, {
+      redirect: "follow",
+      signal:   AbortSignal.timeout(10000),
+      headers:  { "User-Agent": "Mozilla/5.0 (compatible; NewsPoster/1.0)" },
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching news image`);
     return Buffer.from(await res.arrayBuffer());
   }
-  return fs.readFileSync(image);
+  return fs.readFileSync(String(image).replace(/^file:\/\//i, ""));
 }
 
 // Small JPEG for the model (cheap + fast)
 async function prepareImage(image) {
   const sharp = require("sharp");
   const raw = await loadImageBuffer(image);
-  return sharp(raw)
+  return sharp(raw, { failOn: "none" })
     .rotate()
     .resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true })
     .jpeg({ quality: 78 })
@@ -175,11 +199,11 @@ function buildPrompt({ title, titleTokens, photoRatio, modes }) {
 
   if (modes.layout) {
     lines.push(
-      "Poster layout: a dark crimson poster. The news photo fills the TOP of the poster and melts into the dark background. Under it the headline is set in two blocks, both centred:",
-      "   1. YELLOW block = the BIG headline, 3 to 5 lines, every line the SAME font size. It is the eye-catcher that a viewer reads first.",
-      "   2. A glowing red divider line.",
-      "   3. WHITE block = a smaller sub-headline with a black outline, 1 to 2 lines. It adds the extra detail, the reaction, the person or the outcome.",
-      "IMPORTANT: the font size is chosen so that the LONGEST line of a block fills the poster width. Malayalam words are long, so every line holds only 1 to 2 words (3 only when they are very short). A line that is much shorter than its neighbours looks weak, so keep the lines of a block about equal in width."
+      "Poster layout: a black news poster with the photo in the lower half. The headline sits at the top, centred, in two blocks that are read from top to bottom:",
+      "   1. WHITE block (TOP) = the LEAD-IN: the first, smaller part of the title (the setup, the cause, the claim, the first sentence). 1 to 3 lines.",
+      "   2. YELLOW block (BELOW) = the BIG HEADLINE: the key outcome, the punchline or the main result of the story, which the viewer must notice first. 2 to 4 lines, with larger letters.",
+      "The title is read straight through from the first white word to the last yellow word, so both blocks together must read as ONE title in the original order.",
+      "IMPORTANT: each line is centred and scaled to fit the poster width. Malayalam words are long, so a white line holds 2 to 4 words and a yellow line 1 to 3 words (at most 30 characters per line)."
     );
   }
 
@@ -199,27 +223,27 @@ function buildPrompt({ title, titleTokens, photoRatio, modes }) {
   if (modes.layout) {
     lines.push(
       `${n++}. SPLIT THE TITLE BY MEANING into two consecutive parts:`,
-      "   - YELLOW part = the main statement, the strongest hook (who did what / the key quote). It uses the FIRST words of the list. It is usually about two thirds of the title.",
-      "   - WHITE part = the closing clause: the reason, the person speaking, the reaction, the result. It uses ALL the remaining words, usually 2 to 6 words.",
-      "   - Read the whole title first and find the point where the first thought is FINISHED and a new thought STARTS. Typical boundaries: the end of a quotation, a ; or : or . or ? or !, a comma that closes a full clause, or a finished verb followed by a new subject.",
-      "   - Decide by MEANING only. Do NOT cut by length. BOTH parts must make sense when read alone (no dangling fragment).",
-      "   - Never cut inside a name, a number, a quotation, or between a noun and the word that describes it.",
-      "   - Only if the whole title is truly ONE single thought with no closing clause, put ALL words in the YELLOW part and leave the WHITE part empty.",
+      "   - WHITE part = the FIRST words of the list: the lead-in (cause, setup, first clause or first sentence).",
+      "   - YELLOW part = ALL the remaining words: the main outcome / punchline that the story is about. It is usually 35% to 55% of the words and has at least 2 words.",
+      "   - BOTH parts must be MEANINGFUL on their own: each is a complete clause or sentence, never a dangling fragment (do not leave a verb without its subject or a connector word at the end).",
+      "   - Cut exactly where the first thought is FINISHED and the next thought STARTS. Typical boundaries: after a ; or : or . or ? or !, after a comma that closes a full clause, at the end of a quotation, or where a verb phrase closes and a new subject or result begins.",
+      "   - Decide by MEANING only. Do NOT cut by length. Never cut inside a name, a number, a quotation, or between a noun and the word that describes it.",
+      "   - Only if the title is very short (5 words or fewer) or truly ONE indivisible thought, put ALL words in the YELLOW part and leave the WHITE part empty.",
       `${n++}. BREAK each part into LINES:`,
-      "   - YELLOW part: 3 or 4 lines (2 only if the title is very short, 5 only if it is very long). WHITE part: 1 or 2 lines (3 at most for a very long title). The WHOLE poster should have 6 lines or fewer.",
-      `   - 1 to 2 words per line (at most ${LINE_MAX_WORDS}). Aim for lines of about 10 to 22 characters, and make all lines of a block about EQUAL in width.`,
+      "   - WHITE part: 1 or 2 lines (3 at most for a very long title). YELLOW part: 2 or 3 lines (4 at most for a very long title). The WHOLE poster should have 6 lines or fewer.",
+      `   - 1 to ${LINE_MAX_WORDS} words per line. Aim for lines of about 14 to 28 characters, and make all lines of a block about EQUAL in width.`,
       "   - Break at natural phrase boundaries (a noun with its describing word, a verb with its object, an opening quote mark with the word it belongs to). Never end a line on a lone connector word. Keep a number with the word it counts (for example \"1000 രൂപ\" stays together).",
       "HOW TO ANSWER the layout (NUMBERS ONLY, never words):",
-      "   - headLineWordCounts = for each yellow line from top to bottom, how many words it contains.",
-      "   - subLineWordCounts  = for each white line from top to bottom, how many words it contains (empty list if no white part).",
-      `   - ALL numbers together must add up to exactly ${total}, because every word is used once, in order: the yellow lines take words 1, 2, 3 ... and the white lines take the words after them.`,
-      "   - Example for a 8-word title: headLineWordCounts [1,2,1,1], subLineWordCounts [1,2]  (1+2+1+1+1+2 = 8)."
+      "   - leadLineWordCounts = for each WHITE line from top to bottom, how many words it contains (empty list if there is no white part).",
+      "   - headLineWordCounts = for each YELLOW line from top to bottom, how many words it contains.",
+      `   - ALL numbers together must add up to exactly ${total}, because every word is used once, in order: the white lines take words 1, 2, 3 ... first and the yellow lines take the words after them.`,
+      "   - Example for a 9-word title: leadLineWordCounts [3,2], headLineWordCounts [2,2]  (3+2+2+2 = 9)."
     );
   }
 
   if (modes.focus) {
     lines.push(
-      `${n++}. focusX / focusY: where the main subject of the attached photo is (face, person, vehicle, key object), as fractions of the photo from the top-left corner (0 to 1). The photo fills the TOP of the poster as a band of about ${photoRatio}:1 (width:height) and is cropped to that shape. Pick the point that must stay clearly visible; faces should be kept. If the subject is centred, use 0.5 and 0.5.`
+      `${n++}. focusX / focusY: where the main subject of the attached photo is (face, person, vehicle, key object), as fractions of the photo from the top-left corner (0 to 1). The photo fills the lower part of the poster as a block of about ${photoRatio}:1 (width:height) and is cropped to that shape. Pick the point that must stay clearly visible; faces should be kept. If the subject is centred, use 0.5 and 0.5.`
     );
   }
 
@@ -237,9 +261,9 @@ function buildSchema(modes) {
     required.push("focusX", "focusY");
   }
   if (modes.layout) {
+    properties.leadLineWordCounts = { type: "array", items: { type: "integer" } };
     properties.headLineWordCounts = { type: "array", items: { type: "integer" } };
-    properties.subLineWordCounts  = { type: "array", items: { type: "integer" } };
-    required.push("headLineWordCounts", "subLineWordCounts");
+    required.push("leadLineWordCounts", "headLineWordCounts");
   }
   return { type: "object", properties, required };
 }
@@ -302,16 +326,17 @@ const badNumberCut = (line) => /\d,$/.test(line) || /^,\d/.test(line);
 
 // The model answers with word COUNTS per line. The lines are cut from the
 // ORIGINAL title words, so no word can ever change. Returns
-// {headLines, subLines} or null.
-function rebuildFromCounts(headC, subC, titleTokens) {
-  if (!Array.isArray(headC) || !Array.isArray(subC)) return null;
+// {leadLines, headLines} or null.
+//   lead = WHITE lines (first words, top)   head = YELLOW lines (remaining words)
+function rebuildFromCounts(leadC, headC, titleTokens) {
+  if (!Array.isArray(leadC) || !Array.isArray(headC)) return null;
   const toInts = (arr) => arr.map((n) => Math.round(Number(n)));
+  const lead = toInts(leadC);
   const head = toInts(headC);
-  const sub  = toInts(subC);
   if (!head.length) return null;
-  if (head.length > HEAD_MAX_LINES || sub.length > SUB_MAX_LINES) return null;
+  if (lead.length > LEAD_MAX_LINES || head.length > HEAD_MAX_LINES) return null;
 
-  const all = [...head, ...sub];
+  const all = [...lead, ...head];
   if (all.some((c) => !Number.isFinite(c) || c < 1 || c > LINE_MAX_WORDS)) return null;
   if (all.reduce((a, b) => a + b, 0) !== titleTokens.length) return null;
 
@@ -325,15 +350,15 @@ function rebuildFromCounts(headC, subC, titleTokens) {
   if (rebuilt.some(badNumberCut)) return null;
   if (rebuilt.some((l) => tokensOf(l).length > 1 && Array.from(l).length > LINE_MAX_CHARS)) return null;
 
-  const headLines = rebuilt.slice(0, head.length);
-  const subLines  = rebuilt.slice(head.length);
+  const leadLines = rebuilt.slice(0, lead.length);
+  const headLines = rebuilt.slice(lead.length);
 
-  if (subLines.length) {
+  if (leadLines.length) {
+    const leadWords = leadLines.join(" ").split(" ").length;
     const headWords = headLines.join(" ").split(" ").length;
-    const subWords  = subLines.join(" ").split(" ").length;
-    if (headWords < 3 || subWords < 2) return null;
+    if (leadWords < 2 || headWords < 2) return null;
   }
-  return { headLines, subLines };
+  return { leadLines, headLines };
 }
 
 function sanitize(raw, titleTokens, modes) {
@@ -355,10 +380,10 @@ function sanitize(raw, titleTokens, modes) {
   }
 
   if (modes.layout) {
-    const r = rebuildFromCounts(obj.headLineWordCounts, obj.subLineWordCounts, titleTokens);
+    const r = rebuildFromCounts(obj.leadLineWordCounts, obj.headLineWordCounts, titleTokens);
     if (r) {
+      out.leadLines = r.leadLines;
       out.headLines = r.headLines;
-      out.subLines  = r.subLines;
     }
   }
 
@@ -373,178 +398,35 @@ function isComplete(p, modes) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// SHORTENING  (only for titles that are too long for the design)
+// MAIN
 // ═══════════════════════════════════════════════════════════════
 
-const MALAYALAM_RE  = /[ഀ-ൿ]/;
-const ALLOWED_CHARS = /^[ഀ-ൿ‌‍A-Za-z0-9\s.,:;!?'"‘’“”()\-–—&%₹/]+$/;
-
-function shortenLimits(newsItem) {
-  const max    = Number(newsItem.maxWords) || Number(process.env.GEMINI_DIRECTOR_MAX_WORDS) || 18;
-  const target = Number(process.env.GEMINI_DIRECTOR_TARGET_WORDS) || 13;
-  return { max, target: Math.max(6, Math.min(target, max - 2)) };
-}
-
-// Not when the caller decided the text (subtitle, titleLines, "|" in the title)
-function shortenAllowed(newsItem, opts) {
-  if (opts.shorten === false || opts.layout === false) return false;
-  if (process.env.GEMINI_DIRECTOR_SHORTEN === "false") return false;
-  if (newsItem.aiShorten === false) return false;
-  return layoutAllowed(newsItem);
-}
-
-function buildShortenPrompt(title, target) {
-  return [
-    "You are the HEADLINE EDITOR of a Malayalam (Kerala) news channel's social-media posters.",
-    `The headline below is too long for the poster design: the poster shows about ${target} words in big letters. Rewrite it as a SHORT headline of ${Math.max(5, target - 3)} to ${target} words that keeps the full meaning of the story.`,
-    "",
-    "ORIGINAL HEADLINE:",
-    title,
-    "",
-    "Rules:",
-    "- Same language and script as the original (Malayalam stays Malayalam). Use ONLY facts that are in the original. Never add a new fact, name, number, claim or opinion.",
-    "- Keep what matters most: WHO (person / organisation, names written exactly as in the original), WHAT happened, the key number, the key quote. Keep every number exactly as written.",
-    "- Drop the secondary details, background, repeated information and filler words.",
-    "- It must read like a natural, grammatical, COMPLETE headline (not a cut-off sentence). If the original is a quotation followed by the speaker, keep the key of the quote and the speaker.",
-    "- Shape: a strong main statement first, then, if useful, a short closing clause (the reaction, the speaker, the result). The poster shows the main statement in big yellow letters and the closing clause in smaller white letters.",
-    "- Use the words of the original wherever possible. No emojis, no hashtags, no line breaks.",
-    "",
-    'Answer with the JSON object {"headline": "..."} only.',
-  ].join("\n");
-}
-
-const _digits = (t) => String(t).replace(/(\d),(?=\d)/g, "$1").match(/\d+/g) || [];
-const _latin  = (t) => (String(t).match(/[A-Za-z]{2,}/g) || []).map((x) => x.toLowerCase());
-const _stem   = (w) =>
-  Array.from(String(w).replace(/[^ഀ-ൿA-Za-z0-9]/g, "")).slice(0, 4).join("").toLowerCase();
-
-// Returns the cleaned short headline, or null when it cannot be trusted.
-function validateShortTitle(raw, original, target) {
-  const h = String(raw || "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
-  if (!h) return null;
-
-  const hTok = tokensOf(h);
-  const oTok = tokensOf(original);
-  if (hTok.length < 4 || hTok.length > target + 2 || hTok.length >= oTok.length) return null;
-  if (!ALLOWED_CHARS.test(h)) return null;
-  if (MALAYALAM_RE.test(original) && !MALAYALAM_RE.test(h)) return null;
-
-  // nothing new: no new numbers, no new English words
-  const oDigits = new Set(_digits(original));
-  if (_digits(h).some((d) => !oDigits.has(d))) return null;
-  const oLatin = new Set(_latin(original));
-  if (_latin(h).some((w) => !oLatin.has(w))) return null;
-
-  // most words must come from the original (compared by their first letters,
-  // because Malayalam words change their endings)
-  const oStems = new Set(oTok.map(_stem).filter(Boolean));
-  const shared = hTok.filter((w) => oStems.has(_stem(w))).length;
-  if (shared / hTok.length < 0.5) return null;
-
-  return h;
-}
-
-// Pause / skip a key or model after an error (same rules as the layout request)
-function noteError(e, key, model) {
-  if (e.rateLimited) {
-    const wait = e.retryMs && e.retryMs <= 10 * 60 * 1000 ? e.retryMs + 1000 : 30 * 60 * 1000;
-    cooldownUntil.set(`${key}|${model}`, Date.now() + wait);
-    console.warn(`[Director] Rate limit on ${model} — paused ${Math.round(wait / 1000)}s`);
-  } else if (e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504) {
-    cooldownUntil.set(`${key}|${model}`, Date.now() + 20 * 1000);
-    console.warn(`[Director] ${model} overloaded (${e.status}) — trying next model`);
-  } else if (e.status === 404 || e.status === 400) {
-    deadModels.set(model, Date.now() + 10 * 60 * 1000);
-    console.warn(`[Director] ${model} unavailable: ${e.message}`);
-  } else {
-    console.warn(`[Director] ${model} failed: ${e.message} — trying next model`);
-  }
-}
-
-// Asks Gemini for a short version of a too-long title. Returns the validated
-// short title, or null (then the original title is used).
-async function shortenTitle(title, newsItem, opts) {
-  const { target } = shortenLimits(newsItem);
-
-  const cacheKey = crypto.createHash("sha1").update(`short-v1|${target}|${title}`).digest("hex");
-  const hit = cacheGet(cacheKey);
-  if (hit) return hit.text;
-
-  const prompt = buildShortenPrompt(title, target);
-  const schema = { type: "object", properties: { headline: { type: "string" } }, required: ["headline"] };
-  const keys   = getKeys();
-  const models = getModels();
-  const budget = Number(opts.totalMs) || TOTAL_BUDGET_MS;
-  const startedAt = Date.now();
-
-  outer:
-  for (const model of models) {
-    for (const key of keys) {
-      if (!pairAvailable(key, model)) continue;
-      if (Date.now() - startedAt > budget) break outer;
-      try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const note = "\n\nYour previous answer was rejected. Check: it must be shorter than the original, " +
-            `4 to ${target + 2} words, the same language, no new numbers or English words, and mostly the original's own words.`;
-          const text = await callGemini(key, model, attempt ? prompt + note : prompt, null, schema, opts.timeoutMs);
-          let obj = null;
-          try { obj = JSON.parse(String(text).replace(/```json|```/gi, "").trim()); } catch { /* retry */ }
-          const out = validateShortTitle(obj && obj.headline, title, target);
-          if (out) {
-            console.log(`[Director] ✂️ ${model}: title shortened ${tokensOf(title).length} → ${tokensOf(out).length} words`);
-            cacheSet(cacheKey, { text: out });
-            return out;
-          }
-          console.warn(`[Director] ${model}: shortened title rejected${attempt ? "" : " — retrying"}`);
-        }
-      } catch (e) {
-        noteError(e, key, model);
-        if (e.rateLimited) continue;      // next key
-        continue outer;                   // next model
-      }
-    }
-  }
-  return null;
-}
-
 /**
- * Ask Gemini how to typeset the title (yellow / white split, line breaks, photo focus).
- * The title words are never changed.
+ * Ask Gemini how to typeset the title (white lead-in / yellow headline split,
+ * line breaks, photo focus). The title words are never changed.
  *
  * @param {object} newsItem  same object that goes to createNewsPoster
  * @param {object} [opts]
- * @param {string}  [opts.photoRatio="1.38"]  shape of the photo band (width:height)
- * @param {boolean} [opts.layout]     false = do not ask for the yellow/white split
+ * @param {string}  [opts.photoRatio="1.2"]  shape of the photo block (width:height)
+ * @param {boolean} [opts.layout]     false = do not ask for the white/yellow split
  *                                    (default: allowed unless the item/env forbids it)
  * @param {boolean} [opts.focus=true]       false = do not ask for the photo focus
  * @param {boolean} [opts.sendImage=true]   false = never send the photo
  * @param {number}  [opts.totalMs]    time budget for all models together
  * @param {number}  [opts.timeoutMs]  time limit for one request
- * @param {boolean} [opts.shorten]    false = never shorten a long title
  * @returns {Promise<null | {
- *   shortTitle?: string, originalTitle?: string,   // only when the title was too long
  *   focus?: {x:number, y:number},
- *   headLines?: string[], subLines?: string[]|null,
- *   headText?: string, subText?: string, rewritten?: boolean,
+ *   leadLines?: string[], headLines?: string[], subLines?: string[]|null,
+ *   leadText?: string, headText?: string, subText?: string, rewritten?: boolean,
  * }>}
  */
 async function getDirection(newsItem, opts = {}) {
   try {
     if (!isEnabled() || newsItem.aiDirector === false) return null;
 
-    const photoRatio = opts.photoRatio || "1.38";
-    const originalTitle = getTitleText(newsItem);
-    if (!originalTitle) return null;
-
-    // Too long for the design? Let Gemini write a short, meaning-preserving version.
-    let title      = originalTitle;
-    let shortTitle = null;
-    if (shortenAllowed(newsItem, opts) &&
-        tokensOf(originalTitle).length > shortenLimits(newsItem).max) {
-      shortTitle = await shortenTitle(originalTitle, newsItem, opts);
-      if (shortTitle) title = shortTitle;
-    }
-    const shortInfo = shortTitle ? { shortTitle, originalTitle } : null;
+    const photoRatio = opts.photoRatio || "1.2";
+    const title = getTitleText(newsItem);
+    if (!title) return null;
 
     const titleTokens = tokensOf(title);
 
@@ -565,14 +447,14 @@ async function getDirection(newsItem, opts = {}) {
     const modes = { layout: wantLayout, focus: !!imgBuf };
 
     // Nothing to ask for
-    if (!modes.layout && !modes.focus) return shortInfo;
+    if (!modes.layout && !modes.focus) return null;
 
     const totalBudget = Number(opts.totalMs) || TOTAL_BUDGET_MS;
 
-    // "v13-poster2" = prompt version. Change it to redo cached titles.
+    // "v16-flash-split" = prompt version. Change it to redo cached titles.
     const modeKey  = `${modes.layout ? "L" : "-"}${modes.focus ? "F" : "-"}`;
     const cacheKey = crypto.createHash("sha1")
-      .update("v13-poster2|").update(title).update("|").update(modeKey)
+      .update("v16-flash-split|").update(title).update("|").update(modeKey)
       .update("|").update(imgBuf ? crypto.createHash("sha1").update(imgBuf).digest("hex") : "no-img")
       .digest("hex");
 
@@ -598,9 +480,9 @@ async function getDirection(newsItem, opts = {}) {
               if (attempt > 0 && Date.now() - startedAt > totalBudget) break;
               const retryNote =
                 `\n\nYour previous answer was rejected. Check: all numbers must be whole numbers; ` +
-                `each line holds 1 to ${LINE_MAX_WORDS} words; the yellow part has at most ${HEAD_MAX_LINES} lines and the white part at most ${SUB_MAX_LINES}; ` +
-                `the yellow lines must hold at least 3 words and the white lines at least 2 words (or the white list must be empty); ` +
-                `ALL line word counts must add up to exactly ${titleTokens.length}.`;
+                `each line holds 1 to ${LINE_MAX_WORDS} words; the white part has at most ${LEAD_MAX_LINES} lines and the yellow part at most ${HEAD_MAX_LINES}; ` +
+                `the white lines must hold at least 2 words and the yellow lines at least 2 words (or the white list must be empty); ` +
+                `ALL line word counts (white + yellow) must add up to exactly ${titleTokens.length}.`;
               const pr = attempt === 0 ? prompt : prompt + retryNote;
               const text = await callGemini(key, model, pr, imgBuf, schema, opts.timeoutMs);
               p = sanitize(text, titleTokens, modes);
@@ -608,7 +490,7 @@ async function getDirection(newsItem, opts = {}) {
 
             if (isComplete(p, modes)) {
               plan = p;
-              console.log(`[Director] ✅ ${model}: head=${p.headLines ? p.headLines.length : 0} lines, sub=${p.subLines ? p.subLines.length : 0} lines, focus=${p.focus ? "ai" : "centre"}`);
+              console.log(`[Director] ✅ ${model}: white=${p.leadLines ? p.leadLines.length : 0} lines, yellow=${p.headLines ? p.headLines.length : 0} lines, focus=${p.focus ? "ai" : "centre"}`);
               cacheSet(cacheKey, plan);
               break outer;
             }
@@ -616,26 +498,9 @@ async function getDirection(newsItem, opts = {}) {
             if (p && !best) best = p;
             console.warn(`[Director] ${model}: ${p ? "answer failed the word-for-word check" : "unusable answer"} — trying next`);
           } catch (e) {
-            if (e.rateLimited) {
-              // Short per-minute limit → wait what Google says; otherwise assume daily quota
-              const wait = e.retryMs && e.retryMs <= 10 * 60 * 1000 ? e.retryMs + 1000 : 30 * 60 * 1000;
-              cooldownUntil.set(`${key}|${model}`, Date.now() + wait);
-              console.warn(`[Director] Rate limit on ${model} — paused ${Math.round(wait / 1000)}s`);
-            } else if (e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504) {
-              // Google is overloaded (not a key problem): pause this model briefly, try the next
-              cooldownUntil.set(`${key}|${model}`, Date.now() + 20 * 1000);
-              console.warn(`[Director] ${model} overloaded (${e.status}) — trying next model`);
-              continue outer;
-            } else if (e.status === 404 || e.status === 400) {
-              // Model not available / request shape not supported → skip this model for a while
-              deadModels.set(model, Date.now() + 10 * 60 * 1000);
-              console.warn(`[Director] ${model} unavailable: ${e.message}`);
-              continue outer;
-            } else {
-              // timeout / network / server error: try the NEXT model (not the local logic yet)
-              console.warn(`[Director] ${model} failed: ${e.message} — trying next model`);
-              continue outer;
-            }
+            noteError(e, key, model);
+            if (e.rateLimited) continue;   // next key
+            continue outer;                // next model
           }
         }
       }
@@ -645,18 +510,21 @@ async function getDirection(newsItem, opts = {}) {
 
     if (!plan) {
       console.warn("[Director] No direction available — using the local logic");
-      return shortInfo;
+      return null;
     }
 
-    const result = { ...(shortInfo || {}) };
+    const result = {};
     if (plan.focus) result.focus = plan.focus;
 
     if (plan.headLines) {
+      const lead = plan.leadLines && plan.leadLines.length ? plan.leadLines : null;
       result.rewritten = true;
-      result.headLines = plan.headLines;
+      result.leadLines = lead;                 // WHITE lines (top)
+      result.headLines = plan.headLines;       // YELLOW lines (below)
+      result.subLines  = lead;                 // alias of leadLines (older code)
+      result.leadText  = (lead || []).join(" ");
       result.headText  = plan.headLines.join(" ");
-      result.subLines  = plan.subLines && plan.subLines.length ? plan.subLines : null;
-      result.subText   = (plan.subLines || []).join(" ");
+      result.subText   = result.leadText;      // alias of leadText (older code)
     }
 
     return Object.keys(result).length ? result : null;
@@ -670,5 +538,5 @@ module.exports = {
   getDirection,
   isEnabled,
   // exported for tests
-  _internal: { sanitize, rebuildFromCounts, tokensOf, validateShortTitle, shortenTitle },
+  _internal: { sanitize, rebuildFromCounts, tokensOf },
 };
