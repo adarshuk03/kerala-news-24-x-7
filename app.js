@@ -14,7 +14,7 @@ app.use(express.json());
 app.use("/api", newsRoutes);
 
 // Root test route
-app.head("/", (req, res) => {
+app.get("/", (req, res) => {
   res.json({ message: "✅ Server is running on Vercel" });
 });
 
